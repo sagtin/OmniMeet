@@ -1041,6 +1041,11 @@ body {
   display: none !important;
 }
 
+/* People expect their own camera to behave like a mirror. Display only: others receive the real image. */
+.self-view-mirrored {
+  transform: scaleX(-1);
+}
+
 /* Overlay language tag */
 .lang-overlay-tag {
   position: absolute;
@@ -1886,6 +1891,55 @@ input:checked + .slider-round:before {
 
 .action-item-box:hover {
   border-color: #cbd5e1;
+}
+
+.action-btn-subtle {
+  padding: 4px 8px;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--primary-blue);
+  cursor: pointer;
+}
+
+.action-btn-subtle:hover {
+  background-color: var(--primary-blue-light);
+}
+
+/* People tab */
+.people-list-header,
+.people-list-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.people-list-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.people-list-item {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border-light);
+  font-size: 13px;
+}
+
+.people-list-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-main);
+}
+
+.people-list-lang {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 /* Custom Checkbox */
@@ -3451,6 +3505,7 @@ input:checked + .slider-round:before {
 .lobby-cam-name {
   position: absolute;
   top: 12px;
+  bottom: auto;
   left: 14px;
   color: #ffffff;
   font-size: 12px;
@@ -3492,6 +3547,22 @@ input:checked + .slider-round:before {
   background: var(--bg-surface);
   color: var(--text-main);
   outline: none;
+}
+
+.lobby-input-field {
+  width: 100%;
+  padding: 7px 10px;
+  font-family: inherit;
+  font-size: 13px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-main);
+  outline: none;
+}
+
+.lobby-input-field:focus {
+  border-color: var(--primary-blue);
 }
 
 .live-mic-meter {

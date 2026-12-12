@@ -157,7 +157,8 @@ class TranslationEngine:
                 f"[Translation] Translation unavailable: "
                 f"{norm_src} -> {norm_target}"
             )
-            translated = f"[Translation unavailable: {norm_target.upper()}] {text}"
+            # Return the source text; callers treat unchanged text as "not translated".
+            translated = text
 
         return {
             "translated_text": translated,

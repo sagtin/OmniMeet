@@ -236,7 +236,7 @@ def test_frontend_routes_serve_the_complete_meeting_client():
     assert "function submitCopilotQuestion(" in scripts.text
     assert "async function translateTextDetailed(" in scripts.text
     assert "Translation unavailable" in scripts.text
-    assert "bonjour|merci|réunion|tous|bienvenue|aujourd'hui" in scripts.text
+    assert "bonjour|merci|réunion|tous|bienvenue|aujourd" in scripts.text
     assert "Speech recognition is unavailable in this browser" in scripts.text
     assert "rec.onend = () =>" in scripts.text
     assert "Object.assign(transcriptRecord, data)" in scripts.text
@@ -393,6 +393,123 @@ def test_meeting_creation_and_lookup_api():
     assert res_unknown.status_code == 404
 
 
+@pytest.fixture
+def shared_client():
+    """Entering the client puts every socket on one event loop, so broadcasts between them arrive."""
+    with TestClient(app) as entered:
+        yield entered
+
+
+def receive_until(ws, event_type, limit=10):
+    """Returns the next event of one type, skipping unrelated room traffic."""
+    for _ in range(limit):
+        event = ws.receive_json()
+        if event["type"] == event_type:
+            return event
+    pytest.fail(f"No {event_type} event received")
+
+
+def test_chat_message_reaches_the_room_and_its_history(shared_client):
+    """A chat message is delivered as plain text and replayed to late joiners."""
+    room = shared_client.post("/api/meetings", json={}).json()["id"]
+    with shared_client.websocket_connect(f"/ws/room/{room}/usr_ana?name=Ana") as ana:
+        with shared_client.websocket_connect(f"/ws/room/{room}/usr_ben?name=Ben") as ben:
+            ana.send_json({"type": "chat_message", "id": f"msg_{room}", "message": "  Hello Ben  "})
+            received = receive_until(ben, "chat_message")
+            assert received["message"] == "Hello Ben"
+            assert received["senderName"] == "Ana"
+
+        with shared_client.websocket_connect(f"/ws/room/{room}/usr_late?name=Late") as late:
+            history = late.receive_json()["chatMessages"]
+            assert [m["message"] for m in history] == ["Hello Ben"]
+
+
+def test_malformed_events_do_not_end_the_connection(shared_client):
+    """One bad event must be skipped without dropping the participant."""
+    room = shared_client.post("/api/meetings", json={}).json()["id"]
+    with shared_client.websocket_connect(f"/ws/room/{room}/usr_ana?name=Ana") as ana:
+        assert ana.receive_json()["type"] == "room_state"
+        for bad in (["not", "an", "object"], {"type": "chat_message", "message": {"text": "old shape"}},
+                    {"type": "speech_utterance", "text": None}):
+            ana.send_json(bad)
+        ana.send_json({"type": "chat_message", "id": f"ok_{room}", "message": "still here"})
+        assert ana.receive_json()["message"] == "still here"
+
+
+def test_late_close_of_an_old_socket_keeps_the_reconnected_user(shared_client):
+    """After a quick reconnect the old socket can close last. That must not remove the new one."""
+    room = shared_client.post("/api/meetings", json={}).json()["id"]
+    url = f"/ws/room/{room}/usr_ben?name=Ben"
+    old_socket = shared_client.websocket_connect(url).__enter__()
+    receive_until(old_socket, "room_state")
+    with shared_client.websocket_connect(url) as new_socket:
+        receive_until(new_socket, "room_state")
+        old_socket.__exit__(None, None, None)  # waits until the server has finished with it
+        assert "usr_ben" in main.manager.rooms.get(room, {})
+
+
+def test_unavailable_translation_is_not_presented_as_a_translation(monkeypatch, shared_client):
+    """Captions must carry the original text and say that no translation exists."""
+    monkeypatch.setattr(TranslationEngine, "_translate_with_argos", lambda *_args: None)
+    res = shared_client.post("/api/translate", json={
+        "text": "Hello everyone", "sourceLanguage": "en", "targetLanguage": "es",
+    })
+    assert res.json() == {"translatedText": "Hello everyone", "translated": False}
+
+    room = shared_client.post("/api/meetings", json={}).json()["id"]
+    with shared_client.websocket_connect(f"/ws/room/{room}/usr_ana?name=Ana&target_lang=es") as ana:
+        ana.send_json({"type": "speech_utterance", "text": "Hello everyone", "sourceLanguage": "en"})
+        caption = receive_until(ana, "subtitle_stream")
+        assert caption["translatedText"] == "Hello everyone"
+        assert caption["translationAvailable"] is False
+
+
+def test_english_translation_is_saved_with_the_transcript(monkeypatch, shared_client):
+    """Records and the copilot read the saved English text, so it must survive the meeting."""
+    monkeypatch.setattr(TranslationEngine, "_translate_with_argos", lambda _self, _text, _src, tgt: f"translated-{tgt}")
+    room = shared_client.post("/api/meetings", json={}).json()["id"]
+    with shared_client.websocket_connect(f"/ws/room/{room}/usr_ana?name=Ana&target_lang=fr") as ana:
+        ana.send_json({"type": "speech_utterance", "text": "Hola a todos", "sourceLanguage": "es"})
+        caption = receive_until(ana, "subtitle_stream")
+        assert (caption["translatedText"], caption["translationAvailable"]) == ("translated-fr", True)
+    saved = database.get_meeting_transcripts(room)[0]
+    assert (saved["originalText"], saved["translatedText"]) == ("Hola a todos", "translated-en")
+
+
+@pytest.mark.parametrize("text, is_task", [
+    ("Hola a todos, gracias", False),
+    ("We need tools for this", False),
+    ("I will send the report by tomorrow", True),
+    ("Please take care of the invoice", True),
+    ("I'll share the notes", True),
+    ("I will not forget to share the notes", True),
+    ("Can you take care of the invoice?", True),
+    ("I can't do it today, but I will do it by tomorrow", True),
+    ("What we need to do is update the docs", True),
+    ("We won't meet. I will send the notes", True),
+    ("I will not be there", False),
+    ("We don't need to meet", False),
+    ("Do we need to meet", False),
+    ("So when do we need to leave?", False),
+    ("Okay, we will see", False),
+])
+def test_only_real_commitments_become_action_items(text, is_task):
+    found = OmniCopilotEngine().extract_action_items_from_text(text, "Ana", "room")
+    assert bool(found) is is_task
+
+
+def test_database_path_is_configurable():
+    """Docker and Render keep data only if SQLITE_DB_PATH is honoured."""
+    assert str(database.DB_PATH) == os.environ["SQLITE_DB_PATH"]
+
+
+def test_summary_of_a_room_without_records_is_empty():
+    res = client.post("/api/rooms/never-created-room/generate-summary")
+    assert res.status_code == 200
+    assert res.json()["totalUtterances"] == 0
+    assert database.get_meeting("never-created-room") is None
+
+
 def test_meeting_records_export():
     from main import copilot
     old_client = copilot.client
@@ -417,6 +534,9 @@ def test_meeting_records_export():
         assert "transcripts" in data
         assert "actionItems" in data
         assert len(data["transcripts"]) >= 1
+        # The records dialog in app.js reads these exact keys.
+        assert {"code", "title", "createdAt"} <= data["meeting"].keys()
+        assert {"senderName", "sourceLanguage", "originalText", "translatedText"} <= data["transcripts"][0].keys()
 
         # Retrieve markdown export
         md_res = client.get(f"/api/rooms/{m_id}/export-markdown")

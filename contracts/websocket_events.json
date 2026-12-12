@@ -141,10 +141,10 @@
         "roomId": { "type": "string" },
         "senderId": { "type": "string" },
         "senderName": { "type": "string" },
-        "text": { "type": "string" },
+        "message": { "type": "string" },
         "timestamp": { "type": "number" }
       },
-      "required": ["type", "roomId", "senderId", "text"]
+      "required": ["type", "roomId", "senderId", "message"]
     },
     "CopilotQueryPayload": {
       "type": "object",

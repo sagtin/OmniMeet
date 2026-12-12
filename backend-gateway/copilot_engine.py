@@ -23,11 +23,53 @@ except ImportError:
     GEMINI_AVAILABLE = False
 
 
+# Phrases that usually introduce a commitment. Matched on word boundaries so that
+# "todo" does not fire inside "todos" or "need to" inside "need tools".
+ACTION_TRIGGERS = re.compile(
+    r"\b(?:will do|will prepare|will complete|will document|will share|i will|we will|need to|"
+    r"action item|todo|take care of|make sure to|assigned to|by today|by tomorrow|by 6 pm|"
+    r"shall ensure|follow up on)\b"
+)
+
+
+# Spoken captions often have no question mark, so word order ("do we ...") also marks a question.
+REFUSAL = re.compile(
+    r"\b(?:(?:will|shall|can) not|won't|can't|cannot|shan't|(?:will|shall|did) never)\b(?! forget)"
+    r"|\b(?:(?:do|does|did) not|don't|doesn't|didn't|never|no) need to\b"
+)
+QUESTION = re.compile(
+    r"\?$|^(?:(?:so|and|ok|okay|well|then)\s+)*"
+    r"(?:who (?:will|needs)\b|(?:(?:what|when|where|why|how|which)\s+(?:\w+\s+)?)?"
+    r"(?:do|does|did|should|shall|will|would|am|is|are|have|has)\s+"
+    r"(?:i|we|you|they|he|she|it|anyone|someone|everyone)\b)"
+)
+REQUEST = re.compile(r"\b(?:can|could|will|would) (?:you|someone|anyone)\b")
+VAGUE = re.compile(r"\bwill (?:see(?! to)|be (?:there|here|back|right back|late))\b")
+
+
+def is_false_alarm(clause: str) -> bool:
+    """
+    Returns True when a clause contains a trigger phrase but is not a real task: a refusal
+    ("i will not ..."), a question ("do we need to ...") or small talk ("we will see").
+    A question that asks somebody to act ("can you take care of ...?") still counts as a task.
+    """
+    if REFUSAL.search(clause) or VAGUE.search(clause):
+        return True
+    return bool(QUESTION.search(clause)) and not REQUEST.search(clause)
+
+
+def contains_commitment(text: str) -> bool:
+    """Checks clause by clause, so "I can't today, but I will tomorrow" still counts."""
+    lower = text.lower().replace("\u2019", "'").replace("'ll ", " will ")
+    clauses = re.split(r"(?<=[.!?,;])\s+|\s+but\s+", lower.strip())
+    return any(ACTION_TRIGGERS.search(c) and not is_false_alarm(c) for c in clauses)
+
+
 class OmniCopilotEngine:
     def __init__(self):
         self.api_key = os.environ.get("GEMINI_API_KEY")
         self.client = None
-        if GEMINI_AVAILABLE and self.api_key:
+        if GEMINI_AVAILABLE and self.api_key and self.api_key != "your_gemini_api_key_here":
             try:
                 self.client = genai.Client(api_key=self.api_key)
                 print("[OK] OmniCopilot: Gemini API client initialized successfully.")
@@ -44,14 +86,7 @@ class OmniCopilotEngine:
             return None
 
         lower = text.lower()
-        triggers = [
-            "will do", "will prepare", "will complete", "will document", "will share",
-            "i will", "we will", "need to", "action item", "todo", "take care of",
-            "make sure to", "assigned to", "by today", "by tomorrow", "by 6 pm",
-            "shall ensure", "follow up on"
-        ]
-
-        if not any(t in lower for t in triggers):
+        if not contains_commitment(text):
             return None
 
         # Determine priority

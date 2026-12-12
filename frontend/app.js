@@ -78,6 +78,7 @@ const state = {
   activeSearchQuery: "",
   peerConnections: {},   // { [userId]: RTCPeerConnection }
   iceCandidatesQueue: {},// { [userId]: Array<RTCIceCandidateInit> }
+  peerNegotiation: {},   // { [userId]: { makingOffer, ignoreOffer } }
   remoteMediaStreams: {},// { [userId]: MediaStream }
   livekitRoom: null,     // LiveKit Room instance if SFU is active
   mediaTransportMode: "mesh", // "mesh" | "sfu"
@@ -389,6 +390,20 @@ function updateUserAvatar() {
   if (localParticipantName) localParticipantName.textContent = `${state.userName} (You)`;
 }
 
+// The rail icons only lead somewhere useful once a meeting has been created or entered.
+function openMeetingScreenFromNav(view) {
+  if (state.currentView === "meeting" && view === "meeting") return;
+  if (!state.meetingId) {
+    showToast("Create a meeting or enter a code first");
+    return;
+  }
+  if (view === "meeting") {
+    showToast("Choose Join now to enter the meeting");
+    view = "lobby";
+  }
+  switchMainView(view);
+}
+
 // Stage Navigation Controller: "home" | "lobby" | "meeting" | "post-meeting"
 function switchMainView(view) {
   if (state.currentView === "meeting" && (view === "home" || view === "lobby")) {
@@ -421,12 +436,15 @@ function switchMainView(view) {
     lobbyStage?.classList.remove("hidden");
     navLobbyBtn?.classList.add("active");
     copilotSidebar?.classList.add("collapsed");
+    updateLobbyPreviewUI();
     startLobbyPreview();
     updateMeetingLinkDisplays();
   } else if (view === "meeting") {
     meetingStage?.classList.remove("hidden");
     navMeetingBtn?.classList.add("active");
-    copilotSidebar?.classList.remove("collapsed");
+    // On narrow screens the sidebar floats over the call, so let people open it when they want it.
+    const sidebarCoversCall = window.matchMedia("(max-width: 860px)").matches;
+    copilotSidebar?.classList.toggle("collapsed", sidebarCoversCall);
     stopLobbyPreview();
   } else if (view === "post-meeting") {
     postMeetingStage?.classList.remove("hidden");
@@ -648,7 +666,13 @@ function handleRoomState(data) {
     } else if (transcriptEmptyState) {
       transcriptEmptyState.style.display = "flex";
     }
-    state.transcripts.forEach((t) => renderConversationItem(t));
+    state.transcripts.forEach((t) => renderConversationItem({
+      ...t,
+      targetLanguage: state.targetLang,
+      // Saved transcripts keep only the original and its English translation.
+      translationAvailable: t.sourceLanguage === state.targetLang
+        || (t.targetLanguage === state.targetLang && t.translatedText !== t.originalText)
+    }));
   }
 
   // 5. Action items
@@ -685,6 +709,8 @@ function handleRoomEvent(data) {
       lang: data.preferredLanguage,
       targetLang: data.targetLanguage
     });
+    // A rejoining participant has a new connection, so drop the one that belonged to the old one.
+    cleanupPeerConnection(data.userId);
     // Avoid a redundant mesh connection while connected through the SFU.
     if (state.mediaTransportMode !== "sfu") initiatePeerConnection(data.userId);
     showToast(`${data.userName || "A participant"} joined the room`);
@@ -740,6 +766,10 @@ function createPeerConnection(peerId) {
   const pc = new RTCPeerConnection(state.rtcConfig);
   state.peerConnections[peerId] = pc;
   state.iceCandidatesQueue[peerId] = [];
+  state.peerNegotiation[peerId] = { makingOffer: false, ignoreOffer: false };
+
+  // Fires whenever a camera, mic or screen track is added after the first offer.
+  pc.onnegotiationneeded = () => sendPeerOffer(peerId);
 
   // Add all active local media tracks to peer connection
   attachLocalTracksToPC(pc);
@@ -757,32 +787,43 @@ function createPeerConnection(peerId) {
   };
 
   // Remote media track received
-  pc.ontrack = (event) => {
-    let remoteStream = state.remoteMediaStreams[peerId];
-    if (!remoteStream) {
-      remoteStream = new MediaStream();
-      state.remoteMediaStreams[peerId] = remoteStream;
-    }
-    event.streams[0].getTracks().forEach((track) => {
-      remoteStream.addTrack(track);
-    });
-
-    const videoEl = document.getElementById(`video-peer-${peerId}`);
-    if (videoEl) {
-      videoEl.srcObject = remoteStream;
-      videoEl.classList.remove("hidden");
-      const fallback = document.getElementById(`avatar-fallback-${peerId}`);
-      if (fallback) fallback.classList.add("hidden");
-    }
-  };
+  pc.ontrack = (event) => addRemoteTrack(peerId, event.track);
 
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === "disconnected" || pc.connectionState === "failed") {
-      cleanupPeerConnection(peerId);
-    }
+    // "disconnected" is often temporary, so only a real failure restarts the route search.
+    if (pc.connectionState === "failed") pc.restartIce();
   };
 
   return pc;
+}
+
+// Audio and video arrive as separate tracks, so collect both into one stream per participant.
+function addRemoteTrack(peerId, track) {
+  const stream = state.remoteMediaStreams[peerId] || (state.remoteMediaStreams[peerId] = new MediaStream());
+  stream.getTracks()
+    .filter((existing) => existing.kind === track.kind && existing !== track)
+    .forEach((existing) => stream.removeTrack(existing));
+  stream.addTrack(track);
+  updatePeerTileMedia(peerId);
+}
+
+function removeRemoteTrack(peerId, track) {
+  state.remoteMediaStreams[peerId]?.removeTrack(track);
+  updatePeerTileMedia(peerId);
+}
+
+// Show video only while the participant is sending some; otherwise show their initials.
+function updatePeerTileMedia(peerId) {
+  const videoEl = document.getElementById(`video-peer-${peerId}`);
+  if (!videoEl) return;
+  const peer = state.peers[peerId];
+  const stream = state.remoteMediaStreams[peerId];
+  if (stream && videoEl.srcObject !== stream) videoEl.srcObject = stream;
+
+  const hasVideo = Boolean(stream?.getVideoTracks().length) && Boolean(peer?.isCameraOn || peer?.isScreenSharing);
+  // A hidden video element keeps playing the participant's audio.
+  videoEl.classList.toggle("hidden", !hasVideo);
+  document.getElementById(`avatar-fallback-${peerId}`)?.classList.toggle("hidden", hasVideo);
 }
 
 function attachLocalTracksToPC(pc) {
@@ -799,16 +840,31 @@ function attachLocalTracksToPC(pc) {
   }
 }
 
-async function initiatePeerConnection(peerId) {
-  // Have exactly one participant create the offer for each pair. Without a
-  // deterministic caller, simultaneous joins/reconnects can cause SDP glare.
-  if (String(state.userId).localeCompare(String(peerId)) > 0) return;
+async function initiatePeerConnection(peerId, force = false) {
+  // Normally one participant of each pair makes the first offer, which avoids needless collisions.
+  if (!force && isPolitePeer(peerId)) return;
+  if (state.peerConnections[peerId]) return;
+  createPeerConnection(peerId);
+  await sendPeerOffer(peerId);
+}
+
+// When both sides offer at once, the polite side drops its own offer and answers the other one.
+function isPolitePeer(peerId) {
+  return String(state.userId).localeCompare(String(peerId)) > 0;
+}
+
+async function sendPeerOffer(peerId) {
+  const pc = state.peerConnections[peerId];
+  const negotiation = state.peerNegotiation[peerId];
+  if (!pc || !negotiation || negotiation.makingOffer || pc.signalingState !== "stable") return;
+
   try {
-    const pc = createPeerConnection(peerId);
+    negotiation.makingOffer = true;
     const offer = await pc.createOffer({
       offerToReceiveAudio: true,
       offerToReceiveVideo: true
     });
+    if (pc.signalingState !== "stable") return;
     await pc.setLocalDescription(offer);
 
     if (state.ws && state.isConnected) {
@@ -821,6 +877,8 @@ async function initiatePeerConnection(peerId) {
     }
   } catch (err) {
     console.warn(`[WebRTC] Failed to create offer to ${peerId}:`, err);
+  } finally {
+    negotiation.makingOffer = false;
   }
 }
 
@@ -830,15 +888,14 @@ async function handleWebRTCOffer(data) {
 
   try {
     const pc = createPeerConnection(senderId);
-    await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+    const negotiation = state.peerNegotiation[senderId];
+    const collision = negotiation.makingOffer || pc.signalingState !== "stable";
+    negotiation.ignoreOffer = collision && !isPolitePeer(senderId);
+    if (negotiation.ignoreOffer) return;
 
-    // Process any queued ICE candidates
-    if (state.iceCandidatesQueue[senderId]) {
-      for (const cand of state.iceCandidatesQueue[senderId]) {
-        await pc.addIceCandidate(new RTCIceCandidate(cand));
-      }
-      state.iceCandidatesQueue[senderId] = [];
-    }
+    // If this side also had an offer out, setting the remote one rolls it back.
+    await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+    await flushIceCandidates(senderId);
 
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
@@ -856,6 +913,15 @@ async function handleWebRTCOffer(data) {
   }
 }
 
+async function flushIceCandidates(peerId) {
+  const pc = state.peerConnections[peerId];
+  const queued = state.iceCandidatesQueue[peerId] || [];
+  state.iceCandidatesQueue[peerId] = [];
+  for (const candidate of queued) {
+    await pc.addIceCandidate(new RTCIceCandidate(candidate));
+  }
+}
+
 async function handleWebRTCAnswer(data) {
   const senderId = data.senderId;
   const pc = state.peerConnections[senderId];
@@ -863,14 +929,7 @@ async function handleWebRTCAnswer(data) {
 
   try {
     await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
-
-    // Process queued candidates
-    if (state.iceCandidatesQueue[senderId]) {
-      for (const cand of state.iceCandidatesQueue[senderId]) {
-        await pc.addIceCandidate(new RTCIceCandidate(cand));
-      }
-      state.iceCandidatesQueue[senderId] = [];
-    }
+    await flushIceCandidates(senderId);
   } catch (err) {
     console.warn(`[WebRTC] Failed to handle answer from ${senderId}:`, err);
   }
@@ -885,7 +944,8 @@ async function handleWebRTCIceCandidate(data) {
     try {
       await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
     } catch (err) {
-      console.warn(`[WebRTC] Error adding ICE candidate:`, err);
+      // Candidates belonging to an offer we ignored are expected to fail.
+      if (!state.peerNegotiation[senderId]?.ignoreOffer) console.warn(`[WebRTC] Error adding ICE candidate:`, err);
     }
   } else {
     if (!state.iceCandidatesQueue[senderId]) state.iceCandidatesQueue[senderId] = [];
@@ -901,6 +961,8 @@ function handlePeerStateUpdate(data) {
   if ("isCameraOn" in data) state.peers[senderId].isCameraOn = data.isCameraOn;
   if ("isScreenSharing" in data) state.peers[senderId].isScreenSharing = data.isScreenSharing;
   if ("isHandRaised" in data) state.peers[senderId].isHandRaised = data.isHandRaised;
+
+  updatePeerTileMedia(senderId);
 
   // Update DOM tile icons
   const tile = document.getElementById(`peer-tile-${senderId}`);
@@ -951,6 +1013,7 @@ function cleanupPeerConnection(peerId) {
   }
   delete state.remoteMediaStreams[peerId];
   delete state.iceCandidatesQueue[peerId];
+  delete state.peerNegotiation[peerId];
 }
 
 function cleanupAllPeerConnections() {
@@ -1019,7 +1082,7 @@ function renderRemotePeers() {
       <div class="tile-media-wrapper">
         <video id="video-peer-${id}" autoplay playsinline class="remote-video-el hidden"></video>
         <div class="avatar-initials-fallback" id="avatar-fallback-${id}">
-          <span>${initials}</span>
+          <span>${escapeHtml(initials)}</span>
         </div>
         <div class="lang-overlay-tag">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 8l6 6"></path><path d="M4 14l6-6 2-3"></path><path d="M2 5h12"></path><path d="M7 2h1"></path><path d="M22 22l-5-10-5 10"></path><path d="M14 18h6"></path></svg>
@@ -1030,7 +1093,7 @@ function renderRemotePeers() {
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>
         </div>
         <div class="tile-bottom-bar">
-          <span class="participant-name">${cleanName}</span>
+          <span class="participant-name">${escapeHtml(cleanName)}</span>
           <span class="mic-status-icon ${peer.isMuted ? 'muted' : 'unmuted'}">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="22"></line></svg>
           </span>
@@ -1040,15 +1103,23 @@ function renderRemotePeers() {
     remotePeersContainer.appendChild(tile);
 
     // If stream already exists, attach to new video element
-    if (state.remoteMediaStreams[id]) {
-      const v = tile.querySelector(`#video-peer-${id}`);
-      if (v) {
-        v.srcObject = state.remoteMediaStreams[id];
-        v.classList.remove("hidden");
-        tile.querySelector(`#avatar-fallback-${id}`)?.classList.add("hidden");
-      }
-    }
+    updatePeerTileMedia(id);
   });
+}
+
+function renderPeopleList() {
+  const people = [
+    { name: `${state.userName} (You)`, lang: state.sourceLang },
+    ...Object.values(state.peers)
+  ];
+  if (peopleCountLabel) peopleCountLabel.textContent = people.length;
+  if (!peopleList) return;
+  peopleList.innerHTML = people.map((person) => `
+    <div class="people-list-item">
+      <span class="people-list-name">${escapeHtml(person.name || "Guest")}</span>
+      <span class="people-list-lang">${getLanguageName(person.lang)}</span>
+    </div>
+  `).join("");
 }
 
 function updateParticipantCount() {
@@ -1059,7 +1130,7 @@ function updateParticipantCount() {
   if (metaParticipantCount) {
     metaParticipantCount.textContent = total === 1 ? "1 participant" : `${total} participants`;
   }
-  
+  renderPeopleList();
 
   // Unique languages
   const langs = new Set([state.sourceLang, state.targetLang]);
@@ -1133,15 +1204,7 @@ async function startAudioCapture() {
 
     // Add audio track to active WebRTC peer connections
     const audioTrack = stream.getAudioTracks()[0];
-    Object.values(state.peerConnections).forEach((pc) => {
-      const senders = pc.getSenders();
-      const audioSender = senders.find((s) => s.track && s.track.kind === "audio");
-      if (audioSender) {
-        audioSender.replaceTrack(audioTrack);
-      } else {
-        pc.addTrack(audioTrack, stream);
-      }
-    });
+    Object.values(state.peerConnections).forEach((pc) => setOutgoingTrack(pc, audioTrack.kind, audioTrack));
 
     // 16kHz PCM streaming for server VAD/ASR
     if (!state.audioContext || state.audioContext.state === "closed") {
@@ -1190,64 +1253,65 @@ function stopAudioCapture() {
   }
 }
 
+// Screen share wins over the camera, so toggling one never replaces the other by accident.
+function getOutgoingVideoTrack() {
+  if (state.isScreenSharing && state.screenStream) return state.screenStream.getVideoTracks()[0] || null;
+  if (state.isCameraOn && state.cameraStream) return state.cameraStream.getVideoTracks()[0] || null;
+  return null;
+}
+
+// Sends a track on the connection's existing channel for that kind, or stops sending when track is null.
+function setOutgoingTrack(pc, kind, track) {
+  const transceiver = pc.getTransceivers().find((t) => t.receiver.track.kind === kind && t.direction !== "stopped");
+  if (!transceiver) {
+    if (track) pc.addTrack(track);
+    return;
+  }
+  transceiver.sender.replaceTrack(track).catch((err) => console.warn(`[WebRTC] Could not switch ${kind} track:`, err));
+  // Changing the direction triggers the new offer that tells the other side to expect media.
+  if (track && transceiver.direction !== "sendrecv") transceiver.direction = "sendrecv";
+}
+
+async function syncOutgoingVideo() {
+  const track = getOutgoingVideoTrack();
+  updateLocalTile();
+  Object.values(state.peerConnections).forEach((pc) => setOutgoingTrack(pc, "video", track));
+  await syncLiveKitLocalTrack("video", track);
+}
+
+function updateLocalTile() {
+  const track = getOutgoingVideoTrack();
+  if (localVideo) {
+    localVideo.srcObject = track ? (state.isScreenSharing ? state.screenStream : state.cameraStream) : null;
+    localVideo.classList.toggle("hidden", !track);
+    // Mirror only your own camera view. A shared screen must stay readable.
+    localVideo.classList.toggle("self-view-mirrored", !state.isScreenSharing);
+  }
+  if (avatarFallbackLocal) {
+    avatarFallbackLocal.textContent = state.userInitials;
+    avatarFallbackLocal.classList.toggle("hidden", Boolean(track));
+  }
+  toggleCameraBtn?.classList.toggle("active-blue", state.isCameraOn);
+  toggleScreenBtn?.classList.toggle("active-blue", state.isScreenSharing);
+}
+
 async function toggleCamera() {
   if (state.isCameraOn) {
-    // Turn camera off
     state.isCameraOn = false;
-    await syncLiveKitLocalTrack("video", null);
-    if (state.cameraStream) {
-      state.cameraStream.getVideoTracks().forEach((t) => t.stop());
-      state.cameraStream = null;
-    }
-    if (localVideo) {
-      localVideo.srcObject = null;
-      localVideo.classList.add("hidden");
-    }
-    
-    if (avatarFallbackLocal) {
-      avatarFallbackLocal.textContent = state.userInitials;
-      avatarFallbackLocal.classList.remove("hidden");
-    }
-    toggleCameraBtn?.classList.remove("active-blue");
-
-    // Replace video track in peer connections with null
-    Object.values(state.peerConnections).forEach((pc) => {
-      const videoSender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
-      if (videoSender) videoSender.replaceTrack(null);
-    });
-
+    state.cameraStream?.getVideoTracks().forEach((t) => t.stop());
+    state.cameraStream = null;
+    await syncOutgoingVideo();
     showToast("Camera disabled");
   } else {
-    // Turn camera on
     try {
       const videoConstraints = {
         video: cameraSelect && cameraSelect.value !== "default"
           ? { deviceId: { exact: cameraSelect.value } }
           : { width: { ideal: 1280 }, height: { ideal: 720 } }
       };
-      const stream = await navigator.mediaDevices.getUserMedia(videoConstraints);
-      state.cameraStream = stream;
+      state.cameraStream = await navigator.mediaDevices.getUserMedia(videoConstraints);
       state.isCameraOn = true;
-
-      if (localVideo) {
-        localVideo.srcObject = stream;
-        localVideo.classList.remove("hidden");
-      }
-      
-      if (avatarFallbackLocal) avatarFallbackLocal.classList.add("hidden");
-      toggleCameraBtn?.classList.add("active-blue");
-
-      const videoTrack = stream.getVideoTracks()[0];
-      await syncLiveKitLocalTrack("video", videoTrack);
-      Object.values(state.peerConnections).forEach((pc) => {
-        const videoSender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
-        if (videoSender) {
-          videoSender.replaceTrack(videoTrack);
-        } else {
-          pc.addTrack(videoTrack, stream);
-        }
-      });
-
+      await syncOutgoingVideo();
       showToast("Camera enabled");
     } catch (err) {
       console.warn("[Media] Camera access error:", err);
@@ -1260,81 +1324,36 @@ async function toggleCamera() {
 
 async function toggleScreenShare() {
   if (state.isScreenSharing) {
-    stopScreenSharing();
+    await stopScreenSharing();
     showToast("Screen sharing stopped");
-  } else {
-    try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
-      state.screenStream = stream;
-      state.isScreenSharing = true;
-      toggleScreenBtn?.classList.add("active-blue");
-
-      if (localVideo) {
-        localVideo.srcObject = stream;
-        localVideo.classList.remove("hidden");
-      }
-      
-      if (avatarFallbackLocal) avatarFallbackLocal.classList.add("hidden");
-
-      const screenTrack = stream.getVideoTracks()[0];
-      await syncLiveKitLocalTrack("video", screenTrack);
-
-      // Replace track on all active peer connections
-      Object.values(state.peerConnections).forEach((pc) => {
-        const videoSender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
-        if (videoSender) {
-          videoSender.replaceTrack(screenTrack);
-        } else {
-          pc.addTrack(screenTrack, stream);
-        }
-      });
-
-      // Browser native "Stop Sharing" button listener
-      screenTrack.onended = () => {
-        if (state.isScreenSharing) stopScreenSharing();
-      };
-
-      showToast("Sharing your screen 🖥️");
-    } catch (err) {
-      console.warn("[Media] Screen sharing cancelled / error:", err);
-    }
+    return;
   }
 
-  broadcastLocalPeerState();
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+    state.screenStream = stream;
+    state.isScreenSharing = true;
+
+    // Browser native "Stop Sharing" button listener
+    stream.getVideoTracks()[0].onended = () => {
+      if (state.isScreenSharing) stopScreenSharing();
+    };
+
+    await syncOutgoingVideo();
+    broadcastLocalPeerState();
+    showToast("Sharing your screen 🖥️");
+  } catch (err) {
+    console.warn("[Media] Screen sharing cancelled / error:", err);
+  }
 }
 
-function stopScreenSharing() {
-  if (state.screenStream) {
-    state.screenStream.getTracks().forEach((t) => t.stop());
-    state.screenStream = null;
-  }
+async function stopScreenSharing() {
+  state.screenStream?.getTracks().forEach((t) => t.stop());
+  state.screenStream = null;
   state.isScreenSharing = false;
-  toggleScreenBtn?.classList.remove("active-blue");
-
-  // Restore camera track if camera was enabled
-  if (state.isCameraOn && state.cameraStream) {
-    const camTrack = state.cameraStream.getVideoTracks()[0];
-    syncLiveKitLocalTrack("video", camTrack);
-    if (localVideo) localVideo.srcObject = state.cameraStream;
-    Object.values(state.peerConnections).forEach((pc) => {
-      const sender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
-      if (sender) sender.replaceTrack(camTrack);
-    });
-  } else {
-    syncLiveKitLocalTrack("video", null);
-    if (localVideo) {
-      localVideo.srcObject = null;
-      localVideo.classList.add("hidden");
-    }
-    if (avatarFallbackLocal) {
-      avatarFallbackLocal.textContent = state.userInitials;
-      avatarFallbackLocal.classList.remove("hidden");
-    }
-    Object.values(state.peerConnections).forEach((pc) => {
-      const sender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
-      if (sender) sender.replaceTrack(null);
-    });
-  }
+  // Falls back to the camera if it is still on.
+  await syncOutgoingVideo();
+  broadcastLocalPeerState();
 }
 
 async function syncLiveKitLocalTrack(kind, track) {
@@ -1364,28 +1383,22 @@ async function enumerateMediaDevices() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
   try {
     const devices = await navigator.mediaDevices.enumerateDevices();
-    if (micSelect) {
-      micSelect.innerHTML = `<option value="default">Default System Microphone</option>`;
-      devices.filter((d) => d.kind === "audioinput").forEach((d, i) => {
+    [
+      [[micSelect, settingsMicSelect], "audioinput", "Microphone"],
+      [[cameraSelect, settingsCameraSelect], "videoinput", "Camera"]
+    ].forEach(([selects, kind, label]) => selects.forEach((select) => {
+      if (!select) return;
+      const chosen = select.value;
+      select.innerHTML = `<option value="default">Default System ${label}</option>`;
+      // Before permission is given, browsers list devices without an ID. Those cannot be selected.
+      devices.filter((d) => d.kind === kind && d.deviceId && d.deviceId !== "default").forEach((d, i) => {
         const opt = document.createElement("option");
         opt.value = d.deviceId;
-        opt.textContent = d.label || `Microphone ${i + 1}`;
-        micSelect.appendChild(opt);
+        opt.textContent = d.label || `${label} ${i + 1}`;
+        select.appendChild(opt);
       });
-    }
-    
-if (lobbyCameraSelect) {
-    lobbyCameraSelect.innerHTML = `<option value="default">Default System Camera</option>`;
-    devices.filter((d) => d.kind === "videoinput").forEach((d, i) => {
-        const opt = document.createElement("option");
-        opt.value = d.deviceId;
-        opt.textContent = d.label || `Camera ${i + 1}`;
-        lobbyCameraSelect.appendChild(opt);
-    });
-}
-
-      
-    
+      if ([...select.options].some((opt) => opt.value === chosen)) select.value = chosen;
+    }));
   } catch (e) {
     console.warn("Could not enumerate devices:", e);
   }
@@ -1570,12 +1583,13 @@ function renderConversationItem(data) {
   item.dataset.senderId = String(data.senderId || "");
   if (data.isDemo) item.dataset.isDemo = "true";
 
+  // Names and language codes come from other participants, so escape them like the dialogue text.
   item.innerHTML = `
-    <div class="item-avatar avatar-sm">${initials}</div>
+    <div class="item-avatar avatar-sm">${escapeHtml(initials)}</div>
     <div class="item-body">
       <div class="item-meta-header">
-        <span class="item-speaker-name">${cleanName}${data.isDemo ? ' <span style="font-size:10px; background:#ea580c; color:#fff; padding:1px 4px; border-radius:3px; font-weight:700;">DEMO</span>' : ''}</span>
-        <span class="item-lang-pair">${langPair}</span>
+        <span class="item-speaker-name">${escapeHtml(cleanName)}${data.isDemo ? ' <span style="font-size:10px; background:#ea580c; color:#fff; padding:1px 4px; border-radius:3px; font-weight:700;">DEMO</span>' : ''}</span>
+        <span class="item-lang-pair">${escapeHtml(langPair)}</span>
         <span class="item-timestamp">${timeStr}</span>
         <button class="tts-play-btn" title="Play speech audio" data-text="${escapeHtml(trans)}" ${trans ? "" : "disabled"}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>
@@ -1592,23 +1606,10 @@ function renderConversationItem(data) {
  // TTS: Speak only translated speech from other participants
 const isOwnTranscript = data.senderId === state.userId;
 
-const isActuallyTranslated =
-  data.sourceLanguage &&
-  data.targetLanguage &&
-  data.sourceLanguage.toLowerCase() !== data.targetLanguage.toLowerCase();
-
-  // Speak only translated speech from other participants
-console.log("AUTO AUDIO CHECK:", {
-  autoAudioOn: state.autoAudioOn,
-  senderId: data.senderId,
-  userId: state.userId,
-  isOwnTranscript,
-  isActuallyTranslated
-});
-
   if (
   state.autoAudioOn &&
   !isOwnTranscript && 
+  data.translationAvailable !== false &&
   trans.trim()
 ) {
   speakText(trans);
@@ -1742,7 +1743,7 @@ function renderActionItemsList() {
 
     card.innerHTML = `
       <label class="action-checkbox-custom">
-        <input type="checkbox" id="chk-${id}" ${item.completed ? "checked" : ""}>
+        <input type="checkbox" id="chk-${escapeHtml(id)}" ${item.completed ? "checked" : ""}>
         <span class="checkmark"></span>
       </label>
       <div class="action-content" style="flex: 1;">
@@ -1752,7 +1753,7 @@ function renderActionItemsList() {
         </p>
         <div class="action-footer-meta" style="display: flex; align-items: center; justify-content: space-between; margin-top: 4px;">
           <span class="assignee-badge">
-            <span class="assignee-avatar avatar-sm-micro">${initials}</span>
+            <span class="assignee-avatar avatar-sm-micro">${escapeHtml(initials)}</span>
             <span class="assignee-name">${escapeHtml(assignee)}</span>
           </span>
           <span class="due-date" style="font-size: 11px; color: var(--text-muted);">${escapeHtml(item.dueContext || "In-Meeting")}</span>
@@ -1948,8 +1949,8 @@ async function refreshMeetingSummary() {
         if (notesContent) {
           if (mom.totalUtterances > 0 || mom.actionItems.length > 0) {
             notesContent.innerHTML = `
-              <p><strong>Attendees:</strong> ${mom.participants.length ? mom.participants.join(", ") : "None recorded"}</p>
-              <p><strong>Languages:</strong> ${mom.languages.length ? mom.languages.join(", ") : "None"}</p>
+              <p><strong>Attendees:</strong> ${mom.participants.length ? escapeHtml(mom.participants.join(", ")) : "None recorded"}</p>
+              <p><strong>Languages:</strong> ${mom.languages.length ? escapeHtml(mom.languages.join(", ")) : "None"}</p>
               <p><strong>Summary:</strong> ${escapeHtml(mom.summary)}</p>
             `;
           }
@@ -1963,7 +1964,8 @@ async function refreshMeetingSummary() {
 
 // Export MoM Document (.md)
 async function exportMinutesOfMeeting() {
-  if (state.isConnected) {
+  // The export is a plain request, so it also works after leaving, when the socket is closed.
+  if (state.meetingId || state.isConnected) {
     try {
       const res = await fetch(`/api/rooms/${encodeURIComponent(state.roomId)}/export-markdown`);
       if (res.ok) {
@@ -2378,9 +2380,7 @@ autoAudioToggle?.addEventListener("change", () => {
     switchCopilotTab("tab-chat");
   });
 
-  openMoreBtn?.addEventListener("click", () => {
-    settingsModal?.classList.remove("hidden");
-  });
+  openMoreBtn?.addEventListener("click", openSettings);
 
   leaveCallBtn?.addEventListener("click", handleLeaveCall);
 
@@ -2409,8 +2409,8 @@ autoAudioToggle?.addEventListener("change", () => {
   // Top Nav & Rail Navigation
   navHomeBtn?.addEventListener("click", () => switchMainView("home"));
   railBrandLogo?.addEventListener("click", () => switchMainView("home"));
-  navLobbyBtn?.addEventListener("click", () => switchMainView("lobby"));
-  navMeetingBtn?.addEventListener("click", () => switchMainView("meeting"));
+  navLobbyBtn?.addEventListener("click", () => openMeetingScreenFromNav("lobby"));
+  navMeetingBtn?.addEventListener("click", () => openMeetingScreenFromNav("meeting"));
 
   // Lobby Screen Listeners
   joinMeetingBtn?.addEventListener("click", () => handleJoinMeeting(false));
@@ -2436,7 +2436,6 @@ autoAudioToggle?.addEventListener("change", () => {
   lobbyToggleMicBtn?.addEventListener("click", toggleLobbyMic);
   lobbyToggleCamBtn?.addEventListener("click", toggleLobbyCamera);
   lobbyTestSoundBtn?.addEventListener("click", playTestChime);
-  lobbySettingsBtn?.addEventListener("click", () => settingsModal?.classList.remove("hidden"));
 
   lobbyMicSelect?.addEventListener("change", (e) => {
     switchMicrophoneDevice(e.target.value);
@@ -2625,16 +2624,12 @@ autoAudioToggle?.addEventListener("change", () => {
     inviteModal?.classList.add("hidden");
   });
 
-  openSettingsBtn?.addEventListener("click", () => settingsModal?.classList.remove("hidden"));
-  audioSettingsBtn?.addEventListener("click", () => settingsModal?.classList.remove("hidden"));
-  lobbySettingsBtn?.addEventListener("click", () => settingsModal?.classList.remove("hidden"));
+  openSettingsBtn?.addEventListener("click", openSettings);
+  audioSettingsBtn?.addEventListener("click", openSettings);
+  lobbySettingsBtn?.addEventListener("click", openSettings);
   clearDemoBtn?.addEventListener("click", clearDemoData);
   closeSettingsModal?.addEventListener("click", () => settingsModal?.classList.add("hidden"));
-  saveSettingsBtn?.addEventListener("click", () => {
-    if (ttsVoiceSelect) state.ttsVoice = ttsVoiceSelect.value;
-    settingsModal?.classList.add("hidden");
-    showToast("Settings updated");
-  });
+  saveSettingsBtn?.addEventListener("click", applySettings);
 
   helpBtn?.addEventListener("click", () => helpModal?.classList.remove("hidden"));
   closeHelpModal?.addEventListener("click", () => helpModal?.classList.add("hidden"));
@@ -2866,7 +2861,7 @@ function updateMeetingLinkDisplays() {
   if (meetingShareLink) meetingShareLink.value = shareUrl;
   if (newMeetingLinkInput) newMeetingLinkInput.value = shareUrl;
   if (newMeetingCodeSpan) newMeetingCodeSpan.textContent = code;
-  if (headerRoomLabel) headerRoomLabel.textContent = code;
+  if (headerRoomLabel) headerRoomLabel.textContent = state.meetingId ? code : "OmniMeet Hub";
   if (dockMeetingCodeDisplay) dockMeetingCodeDisplay.textContent = code;
   const inviteHint = inviteModal?.querySelector(".modal-helper-text");
   if (inviteHint) {
@@ -2971,9 +2966,20 @@ function stopLobbyPreview() {
   bars?.forEach((b) => b.classList.remove("act"));
 }
 
+function updateLobbyPreviewUI() {
+  const showCamera = state.isCameraOn && Boolean(state.cameraStream);
+  if (lobbyPreviewVideo) {
+    lobbyPreviewVideo.srcObject = showCamera ? state.cameraStream : null;
+    lobbyPreviewVideo.classList.toggle("hidden", !showCamera);
+  }
+  lobbyAvatarFallback?.classList.toggle("hidden", showCamera);
+  lobbyToggleCamBtn?.classList.toggle("active", showCamera);
+  lobbyToggleMicBtn?.classList.toggle("active", !state.isMuted);
+}
+
 function toggleLobbyMic() {
   state.isMuted = !state.isMuted;
-  lobbyToggleMicBtn?.classList.toggle("active", !state.isMuted);
+  updateLobbyPreviewUI();
   if (toggleMicBtn) {
     toggleMicBtn.classList.toggle("muted-state", state.isMuted);
   }
@@ -2983,11 +2989,40 @@ function toggleLobbyMic() {
   showToast(state.isMuted ? "Microphone muted" : "Microphone active");
 }
 
+async function openSettings() {
+  // Device names and IDs only become available after permission is given, so refresh the lists.
+  await enumerateMediaDevices();
+  if (settingsMicSelect && micSelect) settingsMicSelect.value = micSelect.value;
+  if (settingsCameraSelect && cameraSelect) settingsCameraSelect.value = cameraSelect.value;
+  settingsModal?.classList.remove("hidden");
+}
+
+async function applySettings() {
+  settingsModal?.classList.add("hidden");
+  const micChanged = Boolean(micSelect && settingsMicSelect) && micSelect.value !== settingsMicSelect.value;
+  const cameraChanged = Boolean(cameraSelect && settingsCameraSelect) && cameraSelect.value !== settingsCameraSelect.value;
+  if (micChanged) micSelect.value = settingsMicSelect.value;
+  if (cameraChanged) cameraSelect.value = settingsCameraSelect.value;
+
+  // A device that is switched off stays off; the new choice is used when it is next turned on.
+  if (micChanged && !state.isMuted) await switchMicrophoneDevice(micSelect.value);
+  if (cameraChanged && state.isCameraOn) await switchCameraDevice(cameraSelect.value);
+  if (!micChanged && !cameraChanged) showToast("Settings updated");
+}
+
 async function switchMicrophoneDevice(deviceId) {
-  if (!deviceId || deviceId === "default") return;
+  if (!deviceId) return;
+  if (state.currentView === "meeting") {
+    stopAudioCapture();
+    await startAudioCapture();
+    if (state.isMuted) return;
+    await syncLiveKitLocalTrack("audio", state.mediaStream?.getAudioTracks()[0] || null);
+    showToast("Microphone switched");
+    return;
+  }
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { deviceId: { exact: deviceId } }
+      audio: deviceId === "default" ? true : { deviceId: { exact: deviceId } }
     });
     if (state.mediaStream) {
       state.mediaStream.getAudioTracks().forEach((t) => t.stop());
@@ -3001,26 +3036,18 @@ async function switchMicrophoneDevice(deviceId) {
 }
 
 async function switchCameraDevice(deviceId) {
-  if (!deviceId || deviceId === "default") return;
+  if (!deviceId) return;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: { deviceId: { exact: deviceId } }
+      video: deviceId === "default" ? true : { deviceId: { exact: deviceId } }
     });
     if (state.cameraStream) {
       state.cameraStream.getVideoTracks().forEach((t) => t.stop());
     }
     state.cameraStream = stream;
     state.isCameraOn = true;
-    if (lobbyPreviewVideo) {
-      lobbyPreviewVideo.srcObject = stream;
-      lobbyPreviewVideo.classList.remove("hidden");
-    }
-    if (lobbyAvatarFallback) lobbyAvatarFallback.classList.add("hidden");
-    if (localVideo) {
-      localVideo.srcObject = stream;
-      localVideo.classList.remove("hidden");
-    }
-    if (avatarFallbackLocal) avatarFallbackLocal.classList.add("hidden");
+    updateLobbyPreviewUI();
+    await syncOutgoingVideo();
     showToast("Camera switched");
   } catch (err) {
     showToast("Could not switch camera");
@@ -3041,6 +3068,8 @@ async function handleJoinMeeting(startWithScreen = false) {
     state.sourceLang = lobbySpokenLang?.value || homeUserLangSelect?.value || state.sourceLang;
     state.targetLang = lobbyTranslateInto?.value || state.targetLang;
     updateUserAvatar();
+    updateParticipantCount();
+    if (localLangTag) localLangTag.textContent = getLanguageName(state.sourceLang);
     if (meetingTitle) meetingTitle.textContent = state.meetingCode || state.roomId;
     if (headerRoomLabel) headerRoomLabel.textContent = state.meetingCode || state.roomId;
     if (dockMeetingCodeDisplay) dockMeetingCodeDisplay.textContent = state.meetingCode || state.roomId;
@@ -3052,11 +3081,7 @@ async function handleJoinMeeting(startWithScreen = false) {
       await startAudioCapture();
     }
 
-    if (state.cameraStream?.active && localVideo) {
-      localVideo.srcObject = state.cameraStream;
-      localVideo.classList.remove("hidden");
-      avatarFallbackLocal?.classList.add("hidden");
-    }
+    updateLocalTile();
 
     state.meetingSeconds = 0;
     updateMeetingClock();
@@ -3112,7 +3137,6 @@ function handleLeaveCall() {
 
   try { state.speechRecognition?.stop(); } catch (err) {}
   state.isRecognizing = false;
-  state.isMuted = true;
   stopAudioCapture();
 
   [state.cameraStream, state.screenStream].forEach((stream) => {
@@ -3124,6 +3148,7 @@ function handleLeaveCall() {
   state.isScreenSharing = false;
 
   cleanupAllPeerConnections();
+  state.remoteMediaStreams = {};
   try { state.livekitRoom?.disconnect(); } catch (err) {}
   state.livekitRoom = null;
 
@@ -3139,11 +3164,7 @@ function handleLeaveCall() {
   state.peers = {};
   renderRemotePeers();
   updateParticipantCount();
-  if (localVideo) {
-    localVideo.srcObject = null;
-    localVideo.classList.add("hidden");
-  }
-  if (avatarFallbackLocal) avatarFallbackLocal.classList.remove("hidden");
+  updateLocalTile();
   switchMainView("post-meeting");
   if (postMeetingSubtitle) postMeetingSubtitle.textContent = `You left meeting ${state.meetingCode || state.roomId}. Your meeting records are available below.`;
 }
@@ -3158,27 +3179,17 @@ function updateSpeechTestUserLabel() {
 async function toggleLobbyCamera() {
   if (state.isCameraOn) {
     state.isCameraOn = false;
-    if (lobbyPreviewVideo) {
-      lobbyPreviewVideo.srcObject = null;
-      lobbyPreviewVideo.classList.add("hidden");
-    }
-    if (lobbyPreviewImg) lobbyPreviewImg.classList.remove("hidden");
-    lobbyToggleCamBtn?.classList.remove("active");
+    state.cameraStream?.getVideoTracks().forEach((t) => t.stop());
+    state.cameraStream = null;
   } else {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-      state.cameraStream = stream;
+      state.cameraStream = await navigator.mediaDevices.getUserMedia({ video: true });
       state.isCameraOn = true;
-      if (lobbyPreviewVideo) {
-        lobbyPreviewVideo.srcObject = stream;
-        lobbyPreviewVideo.classList.remove("hidden");
-      }
-      if (lobbyPreviewImg) lobbyPreviewImg.classList.add("hidden");
-      lobbyToggleCamBtn?.classList.add("active");
     } catch (err) {
       showToast(describeMediaError(err, "camera"));
     }
   }
+  updateLobbyPreviewUI();
 }
 
 function playTestChime() {
@@ -3327,31 +3338,30 @@ function handleSendInMeetingChat() {
   const text = inMeetingChatInput?.value?.trim();
   if (!text) return;
 
+  if (!state.ws || !state.isConnected) {
+    showToast("Message not sent. Waiting for the meeting to reconnect…");
+    return;
+  }
+
+  // Same shape the gateway broadcasts and stores, so live and saved messages render alike.
   const msg = {
-    id: "msg_" + Math.random().toString(36).substring(2, 9),
-    meetingId: state.roomId,
+    type: "chat_message",
+    id: "msg_" + Date.now() + "_" + Math.random().toString(36).substring(2, 9),
+    roomId: state.roomId,
     senderId: state.userId,
     senderName: state.userName,
-    text: text,
+    message: text,
     timestamp: Date.now()
   };
 
+  state.ws.send(JSON.stringify(msg));
   state.chatMessages.push(msg);
   appendChatMessageToUI(msg);
   if (inMeetingChatInput) inMeetingChatInput.value = "";
-
-  if (state.ws && state.isConnected) {
-    state.ws.send(JSON.stringify({
-      type: "chat_message",
-      roomId: state.roomId,
-      message: msg
-    }));
-  }
 }
 
-function handleReceivedChatMessage(data) {
-  const msg = data.message || data;
-  if (!msg || !msg.text) return;
+function handleReceivedChatMessage(msg) {
+  if (!msg || !msg.message) return;
   if (msg.senderId === state.userId) return; // Already rendered optimistically
 
   state.chatMessages.push(msg);
@@ -3360,7 +3370,7 @@ function handleReceivedChatMessage(data) {
   // If user is currently looking at another tab, notify with toast
   const activeTab = document.querySelector(".copilot-tab.active")?.getAttribute("data-tab");
   if (activeTab !== "tab-chat") {
-    showToast(`New message from ${msg.senderName}: "${msg.text.slice(0, 30)}..."`);
+    showToast(`New message from ${msg.senderName}: "${msg.message.length > 30 ? msg.message.slice(0, 30) + "…" : msg.message}"`);
   }
 }
 
@@ -3388,7 +3398,7 @@ function appendChatMessageToUI(msg) {
       <span>${escapeHtml(msg.senderName || "Participant")}</span>
       <span style="font-size: 10px; color: var(--text-tertiary); margin-left: 4px;">${timeStr}</span>
     </div>
-    <div class="message-content">${escapeHtml(msg.text)}</div>
+    <div class="message-content">${escapeHtml(msg.message)}</div>
   `;
 
   inMeetingChatMessages.appendChild(bubble);
@@ -3456,29 +3466,20 @@ async function handleMediaTransportConfig(mediaConfig) {
 
       room.on(LivekitClient.RoomEvent.TrackSubscribed, (track, publication, participant) => {
         if (track.kind === "video" || track.kind === "audio") {
-          const remoteStream = track.mediaStream || new MediaStream([track.mediaStreamTrack]);
-          const peerId = participant.identity;
-          state.remoteMediaStreams[peerId] = remoteStream;
-
-          const videoEl = document.getElementById(`video-peer-${peerId}`);
-          if (videoEl) {
-            videoEl.srcObject = remoteStream;
-            videoEl.classList.remove("hidden");
-            const fallback = document.getElementById(`avatar-fallback-${peerId}`);
-            if (fallback) fallback.classList.add("hidden");
-          }
+          addRemoteTrack(participant.identity, track.mediaStreamTrack);
         }
+      });
+      room.on(LivekitClient.RoomEvent.TrackUnsubscribed, (track, publication, participant) => {
+        removeRemoteTrack(participant.identity, track.mediaStreamTrack);
       });
 
       await room.connect(livekitUrl, mediaConfig.token);
       state.livekitConnected = true;
       console.log("[Media] Connected to LiveKit SFU room successfully");
 
-      // Publish local camera track if active
-      if (state.cameraStream && state.isCameraOn) {
-        const videoTrack = state.cameraStream.getVideoTracks()[0];
-        if (videoTrack) await syncLiveKitLocalTrack("video", videoTrack);
-      }
+      // Publish the camera or shared screen if active
+      const videoTrack = getOutgoingVideoTrack();
+      if (videoTrack) await syncLiveKitLocalTrack("video", videoTrack);
       // Publish mic if active
       if (state.mediaStream && !state.isMuted) {
         const audioTrack = state.mediaStream.getAudioTracks()[0];
@@ -3491,6 +3492,11 @@ async function handleMediaTransportConfig(mediaConfig) {
       state.livekitPublishedTracks = {};
       if (modePill) modePill.textContent = "P2P MESH";
       if (dMode) dMode.textContent = "WebRTC P2P Mesh (STUN/TURN)";
+      // Participants who arrived while LiveKit was still being tried have no connection yet.
+      // Offer to all of them, because the usual caller may be on LiveKit and never offer.
+      Object.keys(state.peers)
+        .filter((id) => !state.peers[id].isDemo)
+        .forEach((id) => initiatePeerConnection(id, true));
     }
   } else {
     state.mediaTransportMode = "mesh";
@@ -3541,8 +3547,8 @@ function renderMeetingRecordsView(data) {
       <div style="margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--border-color);">
         <h4 style="margin: 0 0 4px; font-size: 16px; color: var(--text-main);">${escapeHtml(meeting.title || "Meeting Records")}</h4>
         <div style="display: flex; gap: 14px; font-size: 12px; color: var(--text-muted);">
-          <span>Code: <strong>${escapeHtml(meeting.meeting_code || state.roomId)}</strong></span>
-          <span>Created: ${meeting.created_at ? new Date(meeting.created_at).toLocaleString() : "Recent"}</span>
+          <span>Code: <strong>${escapeHtml(meeting.code || state.meetingCode || state.roomId)}</strong></span>
+          <span>Created: ${meeting.createdAt ? new Date(meeting.createdAt).toLocaleString() : "Recent"}</span>
         </div>
       </div>
   `;
@@ -3585,7 +3591,7 @@ function renderMeetingRecordsView(data) {
   } else {
     html += `<div style="max-height: 120px; overflow-y: auto; background: var(--bg-subtle); padding: 8px; border-radius: 6px;">`;
     chat.forEach((m) => {
-      html += `<div style="margin-bottom: 4px;"><strong>${escapeHtml(m.sender_name || "User")}:</strong> ${escapeHtml(m.message_text)}</div>`;
+      html += `<div style="margin-bottom: 4px;"><strong>${escapeHtml(m.senderName || "User")}:</strong> ${escapeHtml(m.message)}</div>`;
     });
     html += `</div>`;
   }
@@ -3601,9 +3607,9 @@ function renderMeetingRecordsView(data) {
   } else {
     html += `<div style="max-height: 140px; overflow-y: auto; background: var(--bg-subtle); padding: 8px; border-radius: 6px;">`;
     transcripts.forEach((t) => {
-      html += `<div style="margin-bottom: 4px;"><strong>${escapeHtml(t.sender_name)} (${(t.source_lang || "en").toUpperCase()}):</strong> ${escapeHtml(t.original_text)}`;
-      if (t.translated_text && t.translated_text !== t.original_text) {
-        html += `<br><span style="color: var(--text-secondary); font-style: italic;">└ Translation: ${escapeHtml(t.translated_text)}</span>`;
+      html += `<div style="margin-bottom: 4px;"><strong>${escapeHtml(t.senderName || "Speaker")} (${escapeHtml((t.sourceLanguage || "en").toUpperCase())}):</strong> ${escapeHtml(t.originalText)}`;
+      if (t.translatedText && t.translatedText !== t.originalText) {
+        html += `<br><span style="color: var(--text-secondary); font-style: italic;">└ Translation: ${escapeHtml(t.translatedText)}</span>`;
       }
       html += `</div>`;
     });

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css?v=20261012-3">
+  <link rel="stylesheet" href="/style.css?v=20261212-1">
   <!-- Optional LiveKit Client SDK for SFU media transport -->
   <script src="https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js"></script>
 </head>
@@ -187,7 +187,7 @@
                 <!-- Video Preview Box -->
                 <div class="lobby-cam-box">
                   <div class="avatar-initials-fallback hidden" id="lobbyAvatarFallback">AM</div>
-                  <video id="lobbyPreviewVideo" autoplay muted playsinline class="lobby-cam-media"></video>
+                  <video id="lobbyPreviewVideo" autoplay muted playsinline class="lobby-cam-media self-view-mirrored"></video>
 
                   <!-- Floating Mute & Camera Controls -->
                   <div class="lobby-floating-pill">
@@ -865,6 +865,6 @@
   <!-- TOAST CONTAINER -->
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="/app.js?v=20261107-1"></script>
+  <script src="/app.js?v=20261212-1"></script>
 </body>
 </html>

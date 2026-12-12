@@ -7,10 +7,14 @@ echo                      OmniMeet AI — Conference Platform
 echo ==============================================================================
 echo.
 
-cd /d "%~dp0\.."
+cd /d "%~dp0"
+
+rem Prefer the project's virtual environment when it exists.
+set "PYTHON=python"
+if exist ".venv\Scripts\python.exe" set "PYTHON=.venv\Scripts\python.exe"
 
 echo [*] Checking Python environment...
-python --version >nul 2>&1
+"%PYTHON%" --version >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] Python is not installed or not in your PATH.
     pause
@@ -18,7 +22,7 @@ if errorlevel 1 (
 )
 
 echo [*] Starting OmniMeet Backend Gateway on port 8000...
-start "OmniMeet Gateway" cmd /k "cd backend-gateway && uvicorn main:app --host 0.0.0.0 --port 8000 --reload"
+start "OmniMeet Gateway" cmd /k ""%PYTHON%" -m uvicorn main:app --app-dir backend-gateway --host 0.0.0.0 --port 8000 --reload --reload-dir backend-gateway"
 
 timeout /t 2 >nul
 

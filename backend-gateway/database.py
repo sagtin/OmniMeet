@@ -4,13 +4,16 @@ Implements persistent storage for meetings, transcripts, chat, action items,
 and generated Minutes of Meeting (MoM) using SQLite.
 """
 
+import os
 import sqlite3
 import time
 import json
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 
-DB_PATH = Path(__file__).parent / "omnimeet.db"
+# Relative paths are resolved against this folder, so the database does not depend on
+# where the server was started from. An absolute SQLITE_DB_PATH is used as given.
+DB_PATH = Path(__file__).parent / (os.environ.get("SQLITE_DB_PATH", "").strip() or "omnimeet.db")
 
 
 def get_db_connection() -> sqlite3.Connection:
@@ -23,6 +26,7 @@ def get_db_connection() -> sqlite3.Connection:
 
 def init_db():
     """Initializes tables and indexes."""
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with get_db_connection() as conn:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS meetings (
